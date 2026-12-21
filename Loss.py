@@ -1497,6 +1497,205 @@ class NegSASDRLoss(nn.Module):
         return loss.mean() if self.reduction == "mean" else loss
 
 
+class WhisperFeatLoss(nn.Module):
+    """ASR-oriented loss : distance between estimate and target as a frozen Whisper encoder sees them.
+
+        loss = weight_mel  * mean |M(y) - M(s)|
+             + weight_feat * mean_l ( sum |h_l(y) - h_l(s)| / sum |h_l(s)| )
+
+    M   : Whisper's log-mel front-end (80 / 128 mel, 25 ms window, 10 ms hop, floor = own max - 8, (. + 4) / 4)
+    h_l : output of encoder block l (``layers`` : list of block indices, None = all ; the last block after ``ln_post``)
+
+    The signals are zero-padded to ``pad_sec`` as the recogniser does (30 s : the encoder gets the input it gets
+    when it transcribes the file) and only the frames / tokens (20 ms) that cover the signal are compared.
+    Longer signals are cut into ``pad_sec`` pieces. Whisper is frozen and stays in eval mode ; the gradient
+    reaches the estimate only.
+
+    estim, target : (..., T) at 16 kHz
+    """
+    def __init__(self, model="base", weight_mel=1.0, weight_feat=1.0, layers=None, pad_sec=30.0, download_root=None):
+        super().__init__()
+        import whisper
+        from whisper.audio import N_FFT, HOP_LENGTH, mel_filters
+        w = whisper.load_model(model, device="cpu", download_root=download_root)
+        self.encoder = w.encoder.float().eval().requires_grad_(False)
+        self.n_fft, self.hop = N_FFT, HOP_LENGTH
+        self.register_buffer("mel_fb", mel_filters("cpu", w.dims.n_mels).clone(), persistent=False)
+        self.register_buffer("window", torch.hann_window(N_FFT), persistent=False)
+        n_layer = len(self.encoder.blocks)
+        self.layers = sorted(range(n_layer) if layers is None else [l % n_layer for l in layers])
+        self.n_layer = n_layer
+        self.weight_mel, self.weight_feat = weight_mel, weight_feat
+        self.n_pad = int(round(pad_sec * 16000 / (2 * HOP_LENGTH))) * 2 * HOP_LENGTH   # whole encoder tokens
+        assert self.n_pad // (2 * HOP_LENGTH) <= self.encoder.positional_embedding.shape[0]
+
+    def train(self, mode=True):       # the encoder never leaves eval mode
+        return super().train(False)
+
+    def logmel(self, x):
+        # x : B, n_pad -> B, n_mels, n_pad / hop
+        X = torch.stft(x, self.n_fft, self.hop, window=self.window, return_complex=True)
+        mag = X[..., :-1].abs().square()
+        m = torch.clamp(self.mel_fb @ mag, min=1e-10).log10()
+        m = torch.maximum(m, m.amax(dim=(1, 2), keepdim=True) - 8.0)
+        return (m + 4.0) / 4.0
+
+    def encode(self, mel):
+        enc = self.encoder
+        x = F.gelu(enc.conv1(mel))
+        x = F.gelu(enc.conv2(x)).permute(0, 2, 1)
+        x = x + enc.positional_embedding[: x.shape[1]]
+        feats = []
+        for i, block in enumerate(enc.blocks[: self.layers[-1] + 1]):
+            x = block(x)
+            if i in self.layers:
+                feats.append(enc.ln_post(x) if i == self.n_layer - 1 else x)
+        return feats
+
+    def forward(self, estim, target):
+        T = estim.shape[-1]
+        y, s = estim.reshape(-1, T).float(), target.reshape(-1, T).float()
+        n_seg = -(-T // self.n_pad)
+        pad = n_seg * self.n_pad - T
+        y = F.pad(y, (0, pad)).reshape(-1, self.n_pad)                # B * n_seg, n_pad
+        s = F.pad(s, (0, pad)).reshape(-1, self.n_pad)
+        n_valid = torch.full((n_seg,), self.n_pad, device=y.device)
+        n_valid[-1] = self.n_pad - pad
+        n_valid = n_valid.repeat(y.shape[0] // n_seg)                 # samples of signal in each segment
+        n_frame = -(-n_valid // self.hop)
+        n_token = -(-n_frame // 2)
+
+        M_y = self.logmel(y)
+        with torch.no_grad():
+            M_s = self.logmel(s)
+        mask = (torch.arange(M_y.shape[-1], device=y.device)[None] < n_frame[:, None])[:, None]     # B', 1, frames
+        loss = self.weight_mel * ((M_y - M_s).abs() * mask).sum() / (mask.sum() * M_y.shape[1])
+
+        if self.weight_feat > 0:
+            with torch.no_grad():
+                h_s = self.encode(M_s)
+            h_y = self.encode(M_y)
+            mask = (torch.arange(h_y[0].shape[1], device=y.device)[None] < n_token[:, None])[..., None]   # B', tokens, 1
+            feat = 0.0
+            for a, b in zip(h_y, h_s):
+                feat = feat + ((a - b).abs() * mask).sum() / ((b.abs() * mask).sum() + EPS)
+            loss = loss + self.weight_feat * feat / len(h_y)
+        return loss
+
+
+class AsymLogMelLoss(nn.Module):
+    """Level-free, frame-equal log-mel distance that charges removed speech more than residual noise.
+
+        y' = g y ,  g = <s, y> / <y, y>  per clip          (the output level is free, as in the cos-SDR term)
+        L  = log10( mel |STFT|^2 + floor ) ,  floor = max_clip(mel of s) * 10^(-floor_db / 10)
+        d  = L_s - L_y'                                     (> 0 : speech removed, < 0 : residual left) [bel]
+        loss = mean over (active frames, active bands) of ( alpha * relu(d) + (1 - alpha) * relu(-d) ) ** power
+
+    active frame : clean frame energy > clip max - frame_range_db   (pauses are not scored)
+    active band  : clean band level   > clip max - band_range_db
+    Every active frame counts the same whatever its level : a weak consonant attenuated by 10 dB costs what a vowel
+    attenuated by 10 dB costs (energy-weighted and compressed-magnitude losses weight it by its level ; a per-chunk
+    cos-SDR does not see a per-chunk gain at all). STFT 400 / 160 = the recogniser's frame.
+
+    estim, target : (..., T) at ``sr``
+    """
+    def __init__(self, alpha=0.9, power=2.0, n_fft=400, n_hop=160, n_mels=80, sr=16000,
+                 floor_db=80.0, frame_range_db=45.0, band_range_db=40.0, **kwargs):
+        super().__init__()
+        self.alpha, self.power = alpha, power
+        self.n_fft, self.n_hop = n_fft, n_hop
+        self.floor = 10.0 ** (-floor_db / 10.0)
+        self.frame_thr = 10.0 ** (-frame_range_db / 10.0)
+        self.band_thr = 10.0 ** (-band_range_db / 10.0)
+        mel_fb = torch.from_numpy(librosa.filters.mel(sr=sr, n_fft=n_fft, n_mels=n_mels)).float()
+        self.register_buffer("mel_fb", mel_fb, persistent=False)
+        self.register_buffer("window", torch.hann_window(n_fft), persistent=False)
+
+    def mel(self, x):
+        X = torch.stft(x, self.n_fft, self.n_hop, window=self.window, return_complex=True)
+        return self.mel_fb @ X.abs().square()                                    # B, n_mels, frames
+
+    def forward(self, estim, target):
+        T = estim.shape[-1]
+        y, s = estim.reshape(-1, T).float(), target.reshape(-1, T).float()
+        g = (s * y).sum(-1, keepdim=True) / ((y * y).sum(-1, keepdim=True) + EPS)
+        M_y = self.mel(g * y)
+        with torch.no_grad():
+            M_s = self.mel(s)
+            peak = M_s.amax(dim=(1, 2), keepdim=True)
+            e = M_s.sum(1, keepdim=True)                                         # B, 1, frames
+            mask = (e > e.amax(dim=2, keepdim=True) * self.frame_thr) & (M_s > peak * self.band_thr) & (peak > EPS)
+            floor = peak * self.floor + EPS
+            L_s = torch.log10(M_s + floor)
+        d = L_s - torch.log10(M_y + floor)
+        dist = (self.alpha * F.relu(d) + (1.0 - self.alpha) * F.relu(-d)) ** self.power
+        return (dist * mask).sum() / mask.sum().clamp_min(1)
+
+
+class SNRAwareSpecLoss(nn.Module):
+    """Compressed-magnitude distance whose asymmetry follows the input SNR of the TF bin.
+
+        y' = g y ,  g = <s, y> / <y, y>  per clip  if level_free (the output level is not scored) ,  else  y' = y
+        q  = |S|^2 / |X - S|^2                                   input SNR of the bin ; X : mixture at the reference microphone
+        d  = |S|^gamma - |Y'|^gamma                              (> 0 : speech removed, < 0 : residual left)
+        alpha = alpha_speech where q >= snr_db , alpha_noise elsewhere
+        loss  = sum( alpha * relu(d)^2 + (1 - alpha) * relu(-d)^2 ) / sum( |S|^(2 gamma) )      level_free
+                                                                    / sum( |X|^(2 gamma) )      else (defined without a target too)
+
+    Needs the mixture : called as loss(estim, target, mix=...) -- `ListLoss` passes it to terms with `needs_mix`.
+    Clips without a target (s = 0) contribute nothing if level_free ; else their output is charged as residual, relative to the mixture.
+    `parts()` returns the four sums (removed / residual x speech / noise bins) and the phase term.
+    level_free = True with a level-free main loss (CosSDR) lets the output level run away (lv1_v154 : + 10 dB in two epochs) -> use False.
+
+    w_phase > 0 adds the phase part of the compressed complex distance ||S|^gamma e^(j th_s) - |Y|^gamma e^(j th_y)|^2 = d^2 + 2 |S|^gamma |Y|^gamma (1 - cos(th_s - th_y)),
+    in the speech bins only and with |Y|^gamma detached :
+        loss += w_phase * sum_speech( 2 |S|^gamma sg(|Y'|^gamma) (1 - cos(th_s - th_y)) ) / norm
+    The detach makes it a pure phase request : it cannot be lowered by removing magnitude (a complex / SDR distance can : optimum |Y| = |S| cos).
+    """
+    needs_mix = True
+
+    def __init__(self, alpha_speech=0.9, alpha_noise=0.5, snr_db=-10.0, gamma=0.3, n_fft=512, n_hop=128, level_free=True, w_phase=0.0, **kwargs):
+        super().__init__()
+        self.level_free, self.w_phase = level_free, w_phase
+        self.alpha_speech, self.alpha_noise = alpha_speech, alpha_noise
+        self.snr = 10.0 ** (snr_db / 10.0)
+        self.gamma, self.n_fft, self.n_hop = gamma, n_fft, n_hop
+        self.register_buffer("window", torch.hann_window(n_fft), persistent=False)
+
+    def stft(self, x):
+        return torch.stft(x, self.n_fft, self.n_hop, window=self.window, return_complex=True)
+
+    def parts(self, estim, target, mix):
+        T = estim.shape[-1]
+        y, s, x = estim.reshape(-1, T).float(), target.reshape(-1, T).float(), mix.reshape(-1, T).float()
+        if self.level_free:
+            y = y * ((s * y).sum(-1, keepdim=True) / ((y * y).sum(-1, keepdim=True) + EPS))
+        Y_c = self.stft(y)
+        P_y = Y_c.abs().square() + 1e-8
+        Y = P_y ** (self.gamma / 2)
+        with torch.no_grad():
+            S_c = self.stft(s)
+            X = self.stft(x)
+            P_s, P_n = S_c.abs().square(), (X - S_c).abs().square()
+            speech = P_s >= P_n * self.snr
+            S = (P_s + 1e-8) ** (self.gamma / 2)
+            norm = (S.square().sum() if self.level_free else ((X.abs().square() + 1e-8) ** self.gamma).sum()) + EPS
+        under, over = F.relu(S - Y).square(), F.relu(Y - S).square()
+        phase = estim.new_zeros(())
+        if self.w_phase > 0:
+            cos = (Y_c.real * S_c.real + Y_c.imag * S_c.imag) / (P_y.sqrt() * (P_s + 1e-8).sqrt())
+            phase = (2.0 * S * Y.detach() * (1.0 - cos) * speech).sum() / norm
+        return ((under * speech).sum() / norm, (over * speech).sum() / norm,
+                (under * ~speech).sum() / norm, (over * ~speech).sum() / norm, phase)
+
+    def forward(self, estim, target, mix=None):
+        if mix is None:
+            raise ValueError("SNRAwareSpecLoss needs the mixture : loss(estim, target, mix=noisy[:, ref_mic])")
+        u_s, o_s, u_n, o_n, phase = self.parts(estim, target, mix)
+        return (self.alpha_speech * u_s + (1.0 - self.alpha_speech) * o_s
+                + self.alpha_noise * u_n + (1.0 - self.alpha_noise) * o_n + self.w_phase * phase)
+
+
 class ListLoss(nn.Module):
     def __init__(self,hp, loss_list : list, weight_list = None):
         super(ListLoss, self).__init__()
@@ -1523,13 +1722,18 @@ class ListLoss(nn.Module):
 
         self.n_modules = len(losses)
         self.losses = nn.ModuleList(losses)
+        # terms that also read the mixture (reference microphone) : forward(output, target, mix=...)
+        self.needs_mix = any(getattr(m, "needs_mix", False) for m in losses)
         
-    def forward(self, output, target,return_dict=False):
+    def forward(self, output, target,return_dict=False, mix=None):
         self.weight = self.weight.to(output.device)
         loss = 0
         lost_dict = {}
         for i in range(self.n_modules):
-            l = self.losses[i](output, target) * self.weight[i]
+            if getattr(self.losses[i], "needs_mix", False):
+                l = self.losses[i](output, target, mix=mix) * self.weight[i]
+            else:
+                l = self.losses[i](output, target) * self.weight[i]
             loss += l
             if torch.isnan(l).any():   # .any() : losses with reduction='none' return (B,)
                 print(f"Loss {self.loss_list[i]} is NaN")
